@@ -1,7 +1,7 @@
 #!/bin/sh
 # entrypoint.sh — self-healing container start for the PicoClaw agent.
 #
-# v3.3 (2026-11-27): restores EVERYTHING on boot, not just the workspace:
+# v3.4 (2026-11-27): restores EVERYTHING on boot, not just the workspace:
 #   (a) workspace files (SOUL, skills, tools, configs, crons, state)
 #       from Supabase via bootstrap.sh (v1 behaviour, proven 2026-11-27:
 #       redeploy log "wrote 32 files", "restored SOUL.md (16032 bytes)");
@@ -28,9 +28,19 @@
 #       already listening on 18790). v3.2 therefore checks the gateway
 #       health endpoint FIRST and only starts the binary directly if the
 #       gateway is actually not running.
-# The dashboard password still cannot be restored automatically
-# (launcher-auth.db lives outside the workspace and the agent cannot
-# read it out); it is re-set once on /launcher-setup after a redeploy.
+# (e) the dashboard password, automatically: the launcher's own config
+# file ($PICOCLAW_HOME/launcher-config.json) is restored from the
+# Supabase snapshot row config/launcher-token.json, which holds
+# {"launcher_token": "<password>"}. The launcher's built-in migration
+# (0.3.1, MigrateLegacyLauncherToken) turns that token into the
+# dashboard password at first boot, then removes it from the live
+# file. LESSON from the v3.4 test: the token belongs ONLY in
+# launcher-config.json — putting it into config.json breaks EVERYTHING,
+# because the core config loader rejects unknown fields and the gateway
+# never starts (live service went down 2026-11-27 23:19, restored by
+# removing the field and redeploying). The Supabase row keeps the token
+# for the next redeploy; if the dashboard password is ever changed via
+# the UI, the row must be updated too or the next redeploy resets it.
 # Render note: the service MUST have the PORT environment variable set
 # to 18800, or Render may detect the gateway's port 18790 as the primary
 # port and route the public URL to the gateway (404) instead of the
@@ -91,6 +101,28 @@ restore_security_yml() {
   echo "bootstrap: restored .security.yml from Supabase snapshot"
 }
 
+# --- Restore the launcher token file (auto dashboard password) ---
+# The launcher's own config file is SEPARATE from the core config:
+# launcher-config.json holds launcher_token; config.json holds the
+# model/Telegram settings. Never mix them (see the v3.4 lesson above).
+TOKEN_SNAPSHOT="$WORKSPACE/config/launcher-token.json"
+TOKEN_FILE="$PICOCLAW_HOME/launcher-config.json"
+restore_launcher_token() {
+  if [ ! -f "$TOKEN_SNAPSHOT" ]; then
+    echo "bootstrap: no launcher token snapshot in workspace; skipping" >&2
+    return 0
+  fi
+  # Must be valid JSON containing a non-empty launcher_token.
+  if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("launcher_token")' "$TOKEN_SNAPSHOT" 2>/dev/null; then
+    echo "bootstrap: snapshot config/launcher-token.json is not valid JSON with launcher_token; skipping" >&2
+    return 0
+  fi
+  mkdir -p "$PICOCLAW_HOME"
+  cp "$TOKEN_SNAPSHOT" "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  echo "bootstrap: restored launcher-config.json (launcher_token) from Supabase snapshot"
+}
+
 # --- Does the live launcher config look like ours? (model present) ---
 launcher_config_ok() {
   [ -f "$LAUNCHER_CONFIG" ] && grep -q '"freellmapi"' "$LAUNCHER_CONFIG" 2>/dev/null
@@ -102,6 +134,7 @@ fi
 
 restore_launcher_config
 restore_security_yml
+restore_launcher_token
 
 picoclaw-launcher -console -public -no-browser &
 LAUNCHER_PID=$!
