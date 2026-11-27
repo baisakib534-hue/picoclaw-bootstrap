@@ -1,7 +1,7 @@
 #!/bin/sh
 # entrypoint.sh — self-healing container start for the PicoClaw agent.
 #
-# v3.1 (2026-11-27): restores EVERYTHING on boot, not just the workspace:
+# v3.2 (2026-11-27): restores EVERYTHING on boot, not just the workspace:
 #   (a) workspace files (SOUL, skills, tools, configs, crons, state)
 #       from Supabase via bootstrap.sh (v1 behaviour, proven 2026-11-27:
 #       redeploy log "wrote 32 files", "restored SOUL.md (16032 bytes)");
@@ -14,17 +14,28 @@
 #       config/security.yml. LESSON from the v3 test (2026-11-27): the
 #       launcher keeps secrets in .security.yml, NOT in config.json —
 #       config.json has no api_key/token fields at all, so a config-only
-#       snapshot leaves the gateway with no model and no Telegram;
+#       snapshot leaves the gateway with no model and no Telegram.
+#       LESSON from the v3.1 test: the token's path in .security.yml is
+#       channel_list.telegram.settings.token (NOT channels.telegram.token
+#       — that path is silently ignored, the key path model_list.<name>
+#       .api_keys works). The snapshot row now uses the correct path.
 #   (d) the gateway auto-starts: first via the launcher's own Process
-#       API (POST /api/process/start on localhost:18800); the v3 test
-#       showed that API returns {"error":"unauthorized"} without a
-#       session, so on repeated failure the entrypoint falls back to
-#       starting the gateway binary directly (`picoclaw gateway`) and
-#       logs its health check — no manual "Start Gateway" after a
-#       restart/redeploy either way.
+#       API (POST /api/process/start on localhost:18800). LESSON from the
+#       v3.1 test: the launcher starts the gateway on boot ITSELF, so the
+#       API's {"error":"unauthorized"} (no dashboard password exists yet
+#       at boot) does NOT mean the gateway is down — the direct-start
+#       fallback in v3.1 only ever hit a port conflict (a gateway was
+#       already listening on 18790). v3.2 therefore checks the gateway
+#       health endpoint FIRST and only starts the binary directly if the
+#       gateway is actually not running.
 # The dashboard password still cannot be restored automatically
 # (launcher-auth.db lives outside the workspace and the agent cannot
 # read it out); it is re-set once on /launcher-setup after a redeploy.
+# Render note: the service MUST have the PORT environment variable set
+# to 18800, or Render may detect the gateway's port 18790 as the primary
+# port and route the public URL to the gateway (404) instead of the
+# launcher dashboard. PORT=18800 was set on the picoclaw service on
+# 2026-11-27 and persists across redeploys.
 # FAIL-OPEN throughout: a restore failure must never stop the launcher.
 set +e
 
@@ -58,8 +69,9 @@ restore_security_yml() {
     echo "bootstrap: no security snapshot in workspace; skipping" >&2
     return 0
   fi
-  # Sanity check: must look like our snapshot (model key + telegram token).
-  if ! grep -q 'freellmapi' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'telegram' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'api_keys' "$SECURITY_SNAPSHOT" 2>/dev/null; then
+  # Sanity check: must look like our snapshot (model key + telegram token
+  # under channel_list.<name>.settings.token).
+  if ! grep -q 'freellmapi' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'channel_list' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'settings' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'api_keys' "$SECURITY_SNAPSHOT" 2>/dev/null; then
     echo "bootstrap: snapshot config/security.yml does not look like our secrets file; skipping" >&2
     return 0
   fi
@@ -104,9 +116,11 @@ LAUNCHER_PID=$!
 
 # --- Gateway auto-start: ask the launcher to start its gateway once it
 # answers on :18800. Retries a few times; logs whatever the API says so
-# the deploy log proves whether it worked. If the API keeps refusing
-# (it returns {"error":"unauthorized"} without a dashboard session),
-# fall back to starting the gateway binary directly. ---
+# the deploy log proves whether it worked. If the API keeps refusing,
+# check the gateway health endpoint FIRST: the launcher starts the
+# gateway on boot itself, so "unauthorized" from the API (no dashboard
+# password exists yet at boot) does not mean the gateway is down. Only
+# start the gateway binary directly if it is actually not running. ---
 (
   started=""
   i=0
@@ -134,15 +148,23 @@ LAUNCHER_PID=$!
     sleep 10
   done
   if [ -z "$started" ]; then
-    echo "bootstrap: launcher API refused auto-start; trying direct gateway start" >&2
-    if command -v picoclaw >/dev/null 2>&1; then
-      picoclaw gateway &
-      echo "bootstrap: gateway started directly (pid $!)"
-      sleep 10
-      echo "bootstrap: gateway health: $(curl -s -m 5 http://127.0.0.1:18790/health 2>/dev/null || echo unreachable)"
-    else
-      echo "bootstrap: gateway auto-start did NOT report running after 3 attempts and no picoclaw binary found; start it from the dashboard" >&2
-    fi
+    HEALTH=$(curl -s -m 5 http://127.0.0.1:18790/health 2>/dev/null)
+    case "$HEALTH" in
+      *'"status":"ok"'*|*'"status": "ok"'*)
+        echo "bootstrap: gateway already running (launcher started it on boot); skipping direct start"
+        ;;
+      *)
+        echo "bootstrap: launcher API refused auto-start and gateway is not healthy; trying direct gateway start" >&2
+        if command -v picoclaw >/dev/null 2>&1; then
+          picoclaw gateway &
+          echo "bootstrap: gateway started directly (pid $!)"
+          sleep 10
+          echo "bootstrap: gateway health: $(curl -s -m 5 http://127.0.0.1:18790/health 2>/dev/null || echo unreachable)"
+        else
+          echo "bootstrap: gateway auto-start did NOT report running after 3 attempts and no picoclaw binary found; start it from the dashboard" >&2
+        fi
+        ;;
+    esac
   fi
 ) &
 
