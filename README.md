@@ -5,7 +5,7 @@ Self-healing boot for the PicoClaw agent on Render. The PicoClaw service runs on
 ## How it works
 
 - `bootstrap.sh` — POSIX sh, fail-open. At container start it installs `curl` / `gcompat` / `nodejs` if missing, pulls every row of the Supabase `agent_files` table using `$SUPABASE_URL` + `$SUPABASE_SERVICE_KEY` from the environment (never hardcoded, never printed), and writes the workspace files (SOUL, skills, tools, configs, crons, state) to `$HOME/.picoclaw/workspace`. On any error it still exits 0 so the launcher starts.
-- `entrypoint.sh` — runs `bootstrap.sh`, then starts the launcher exactly as the stock image does (`picoclaw-launcher -console -public -no-browser`). v2 (2026-11-17): the launcher runs in the background and a SOUL guard watches the workspace for the life of the container — the launcher's first-run initialisation overwrites the restored SOUL.md with its 351-byte default, so whenever SOUL.md is missing or smaller than 1,000 bytes the guard re-runs `bootstrap.sh` so the full restored SOUL (and workspace file set) wins. A healthy SOUL is never touched.
+- `entrypoint.sh` — runs `bootstrap.sh`, restores the launcher config (see below), then starts the launcher exactly as the stock image does (`picoclaw-launcher -console -public -no-browser`). v2 (2026-11-17): the launcher runs in the background and a SOUL guard watches the workspace for the life of the container — the launcher's first-run initialisation overwrites the restored SOUL.md with its 351-byte default, so whenever SOUL.md is missing or smaller than 1,000 bytes the guard re-runs `bootstrap.sh` so the full restored SOUL (and workspace file set) wins. A healthy SOUL is never touched. v3 (2026-11-27): also restores `/root/.picoclaw/config.json` (model, Telegram, max_tokens) from the Supabase snapshot row `config/launcher-config.json` (already in the workspace after bootstrap), re-checks it 20s after launch and restarts the launcher once if its init overwrote it, keeps a config guard alongside the SOUL guard, and auto-starts the gateway via the launcher's own API (`POST /api/process/start` on localhost:18800) with retries — no manual "Start Gateway" after a restart/redeploy. The deploy log proves each step ("restored launcher config.json", "gateway auto-start", "gateway status").
 - `Dockerfile` — builds on the stock image (`docker.io/sipeed/picoclaw:launcher`), copies in `bootstrap.sh` and `entrypoint.sh`, and sets the entrypoint. No start-command trickery is needed: Render's Docker Command cannot chain shell commands — it execs the first word directly, with no shell, so `sh -c "..."` wrappers and `;` chains both fail there.
 - `.github/workflows/docker.yml` — on every push to `main` that touches these files, builds the image and pushes it to GHCR as `ghcr.io/baisakib534-hue/picoclaw-bootstrap:latest` (public).
 
@@ -17,9 +17,14 @@ Self-healing boot for the PicoClaw agent on Render. The PicoClaw service runs on
 
 ## What does NOT survive a redeploy (known limits)
 
-- The dashboard password (stored in `.security.yml`, outside the workspace; the launcher has no password env var). Re-set it on `/launcher-setup` after a redeploy.
-- The launcher's own model config (stored in `/root/.picoclaw/config.json`, outside the workspace — its format could not be safely inspected, so bootstrap does not guess-write it). Re-set the default model on the Models page after a redeploy and verify it on the Models page.
-- The agent chat history. The workspace (SOUL, skills, tools, configs, crons, state) DOES survive — that is what this repo restores.
+- The dashboard password (stored in `launcher-auth.db`, outside the workspace; the launcher has no password env var, and the agent cannot read the file out of the container to snapshot it). Re-set it on `/launcher-setup` after a redeploy — 30 seconds.
+- The agent chat history. Everything else survives — see below.
+
+## What DOES survive (v3)
+
+- The workspace (SOUL, skills, tools, configs, crons, state) — restored by `bootstrap.sh` from Supabase (proven 2026-11-27: redeploy log "wrote 32 files", "restored SOUL.md (16032 bytes)").
+- The launcher's own model config — restored by `entrypoint.sh` v3 from the Supabase snapshot row `config/launcher-config.json` (16,025 bytes, captured 2026-11-27 from the dashboard's Raw Config; no masked fields; `max_tokens` is 0 = no cap, per the owner's order). **Keep the snapshot current:** whenever the model, Telegram, or any launcher setting changes, re-capture Raw Config into that Supabase row (dashboard → Raw Config → Supabase Table Editor, `agent_files`, update the row) — otherwise the next redeploy restores the older snapshot.
+- The gateway starts itself — `entrypoint.sh` v3 calls the launcher's Process API after boot.
 
 ## What DOES survive (workspace config files)
 
