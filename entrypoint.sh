@@ -1,7 +1,7 @@
 #!/bin/sh
 # entrypoint.sh — self-healing container start for the PicoClaw agent.
 #
-# v3.2 (2026-11-27): restores EVERYTHING on boot, not just the workspace:
+# v3.3 (2026-11-27): restores EVERYTHING on boot, not just the workspace:
 #   (a) workspace files (SOUL, skills, tools, configs, crons, state)
 #       from Supabase via bootstrap.sh (v1 behaviour, proven 2026-11-27:
 #       redeploy log "wrote 32 files", "restored SOUL.md (16032 bytes)");
@@ -73,6 +73,16 @@ restore_security_yml() {
   # under channel_list.<name>.settings.token).
   if ! grep -q 'freellmapi' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'channel_list' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'settings' "$SECURITY_SNAPSHOT" 2>/dev/null || ! grep -q 'api_keys' "$SECURITY_SNAPSHOT" 2>/dev/null; then
     echo "bootstrap: snapshot config/security.yml does not look like our secrets file; skipping" >&2
+    return 0
+  fi
+  # Structural check: reject the known-bad shape from the v3.2 test, where
+  # a mangled write put "settings:" at the same level as "telegram:" (and
+  # "token:" at column 0). That shape makes the loader create a bogus
+  # channel literally named "settings", which breaks the whole config.
+  # Valid shapes have settings at 4 spaces with token at 6, or the flat
+  # token directly under the channel name — neither has these lines.
+  if grep -q '^  settings:' "$SECURITY_SNAPSHOT" 2>/dev/null || grep -q '^token:' "$SECURITY_SNAPSHOT" 2>/dev/null; then
+    echo "bootstrap: snapshot config/security.yml has broken indentation (settings/token at wrong level); skipping" >&2
     return 0
   fi
   mkdir -p "$PICOCLAW_HOME"
